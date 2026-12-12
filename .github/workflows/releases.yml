@@ -1,0 +1,73 @@
+name: CVE-DATABASE Releases
+
+# No `workflow_run` trigger on purpose: the release is built once a month on the 1st
+# (scheduled an hour after the Sunday/Wednesday 00:07 sync window).
+on:
+  schedule:
+    - cron: "7 1 1 * *"   # 1st of every month at 01:07 IST (off the :00 mark)
+      timezone: Asia/Kolkata
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cve-database-release
+  cancel-in-progress: false
+
+jobs:
+  zip-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout synced data
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate source directories
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for dir in cvelistV5 nvd-json-data-feeds; do
+            [[ -d "$dir" ]] || { echo "::error::Required directory '$dir' is missing."; exit 1; }
+          done
+
+      - name: Build ZIP assets (in parallel)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          zip -qr -X cvelistV5.zip cvelistV5 -x 'cvelistV5/.git/*' 'cvelistV5/**/.git/*' &
+          pid_one=$!
+          zip -qr -X nvd-json-data-feeds.zip nvd-json-data-feeds -x 'nvd-json-data-feeds/.git/*' 'nvd-json-data-feeds/**/.git/*' &
+          pid_two=$!
+          wait "$pid_one"
+          wait "$pid_two"
+          ls -lh cvelistV5.zip nvd-json-data-feeds.zip
+          for f in cvelistV5.zip nvd-json-data-feeds.zip; do
+            (( $(stat -c %s "$f") < 2147483648 )) || { echo "::error::$f exceeds GitHub's 2 GiB release-asset limit."; exit 1; }
+          done
+
+      - name: Create release, then prune previous automated releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+        run: |
+          set -Eeuo pipefail
+          sha="$(git rev-parse HEAD)"
+          tag="auto-zip-$(date -u +'%Y-%m-%d-%H%M%S')"
+
+          gh release create "$tag" \
+            cvelistV5.zip nvd-json-data-feeds.zip \
+            --target "$sha" --latest \
+            --title "Automated ZIP Release $(date -u +'%Y-%m-%d %H:%M UTC')" \
+            --notes "Automated ZIP release of cvelistV5 and nvd-json-data-feeds (commit ${sha:0:7})."
+
+          # Only touch releases this workflow created (tag prefix auto-zip-);
+          # never delete manually created releases/tags.
+          while IFS= read -r old_tag; do
+            [[ -n "$old_tag" && "$old_tag" != "$tag" ]] || continue
+            echo "Deleting previous release/tag: $old_tag"
+            gh release delete "$old_tag" --yes --cleanup-tag
+          done < <(gh release list --limit 1000 --json tagName \
+                     --jq '.[] | select(.tagName | startswith("auto-zip-")) | .tagName')
