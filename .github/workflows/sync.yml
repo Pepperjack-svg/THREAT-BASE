@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Sync even if the upstream commits are unchanged"
+        description: "Sync even if the upstream commits/feeds are unchanged"
         type: boolean
         required: false
         default: false
@@ -22,19 +22,26 @@ concurrency:
 env:
   REPO_ONE: https://github.com/CVEProject/cvelistV5.git
   REPO_TWO: https://github.com/fkie-cad/nvd-json-data-feeds.git
+  REPO_KEV: https://github.com/cisagov/kev-data.git
+  EPSS_URL: https://epss.empiricalsecurity.com/epss_scores-current.csv.gz
   REPO_ONE_DIR: cvelistV5
   REPO_TWO_DIR: nvd-json-data-feeds
+  KEV_DIR: cisa-kev
+  EPSS_DIR: epss
   STATE_FILE: .upstream-state
 
 jobs:
-  # Cheap gate (~10s): compare upstream HEADs with the SHAs recorded by the last
-  # successful sync. Avoids checking out / cloning / hashing ~850k files when
-  # nothing changed.
+  # Cheap gate (~10s): compare upstream HEADs / ETag with the state recorded by the
+  # last successful sync. Avoids checking out / cloning ~850k files when nothing changed.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       changed: ${{ steps.compare.outputs.changed }}
+      sync_cve: ${{ steps.compare.outputs.sync_cve }}
+      sync_nvd: ${{ steps.compare.outputs.sync_nvd }}
+      sync_kev: ${{ steps.compare.outputs.sync_kev }}
+      sync_epss: ${{ steps.compare.outputs.sync_epss }}
     steps:
       - name: Checkout state file only
         uses: actions/checkout@v4
@@ -43,7 +50,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Compare upstream HEADs with last synced state
+      - name: Compare upstream state with last synced state
         id: compare
         shell: bash
         env:
@@ -52,18 +59,50 @@ jobs:
           set -Eeuo pipefail
           one_sha="$(git ls-remote "$REPO_ONE" HEAD | cut -f1)"
           two_sha="$(git ls-remote "$REPO_TWO" HEAD | cut -f1)"
-          for sha in "$one_sha" "$two_sha"; do
+          kev_sha="$(git ls-remote "$REPO_KEV" HEAD | cut -f1)"
+          for sha in "$one_sha" "$two_sha" "$kev_sha"; do
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve an upstream HEAD (got '$sha')."; exit 1; }
           done
-          current="$REPO_ONE_DIR $one_sha"$'\n'"$REPO_TWO_DIR $two_sha"
-          previous="$(cat "$STATE_FILE" 2>/dev/null || true)"
-          if [[ "$FORCE" == "true" || "$current" != "$previous" ]]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Upstream changed (or force requested): proceeding with sync."
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Upstream unchanged ($one_sha / $two_sha); skipping sync."
+
+          epss_headers="$(curl -fsSIL --retry 3 --retry-delay 2 "$EPSS_URL" | tr -d '\r')"
+          epss_id="$(printf '%s\n' "$epss_headers" | awk -F': *' 'tolower($1)=="etag"{val=$2} END{gsub(/[" ]/, "", val); print val}')"
+          if [[ -z "$epss_id" ]]; then
+            epss_id="$(printf '%s\n' "$epss_headers" | awk -F': *' 'tolower($1)=="last-modified"{val=$2} END{gsub(/[ ,:]+/, "_", val); print val}')"
           fi
+          [[ -n "$epss_id" ]] || { echo "::error::Could not resolve EPSS ETag or Last-Modified header."; exit 1; }
+
+          prev_state() {
+            awk -v k="$1" '$1 == k {print $2; exit}' "$STATE_FILE" 2>/dev/null || true
+          }
+          prev_one="$(prev_state "$REPO_ONE_DIR")"
+          prev_two="$(prev_state "$REPO_TWO_DIR")"
+          prev_kev="$(prev_state "$KEV_DIR")"
+          prev_epss="$(prev_state "$EPSS_DIR")"
+
+          sync_cve="false"
+          sync_nvd="false"
+          sync_kev="false"
+          sync_epss="false"
+          [[ "$FORCE" == "true" || "$one_sha" != "$prev_one" ]] && sync_cve="true"
+          [[ "$FORCE" == "true" || "$two_sha" != "$prev_two" ]] && sync_nvd="true"
+          [[ "$FORCE" == "true" || "$kev_sha" != "$prev_kev" ]] && sync_kev="true"
+          [[ "$FORCE" == "true" || "$epss_id" != "$prev_epss" ]] && sync_epss="true"
+
+          if [[ "$sync_cve" == "true" || "$sync_nvd" == "true" || "$sync_kev" == "true" || "$sync_epss" == "true" ]]; then
+            changed="true"
+            echo "Proceeding with sync (cve=$sync_cve nvd=$sync_nvd kev=$sync_kev epss=$sync_epss)."
+          else
+            changed="false"
+            echo "All upstreams unchanged; skipping sync."
+          fi
+
+          {
+            echo "changed=$changed"
+            echo "sync_cve=$sync_cve"
+            echo "sync_nvd=$sync_nvd"
+            echo "sync_kev=$sync_kev"
+            echo "sync_epss=$sync_epss"
+          } >> "$GITHUB_OUTPUT"
 
   sync:
     needs: check
@@ -73,8 +112,12 @@ jobs:
     permissions:
       contents: write
     env:
-      # Abort if an upstream clone has fewer than this % of the files we already track.
+      # Abort if an upstream dataset shrinks below this % of what we already track.
       MIN_RETAIN_PERCENT: "95"
+      SYNC_CVE: ${{ needs.check.outputs.sync_cve }}
+      SYNC_NVD: ${{ needs.check.outputs.sync_nvd }}
+      SYNC_KEV: ${{ needs.check.outputs.sync_kev }}
+      SYNC_EPSS: ${{ needs.check.outputs.sync_epss }}
     steps:
       - name: Checkout target repository
         uses: actions/checkout@v4
@@ -87,59 +130,41 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Clone upstream repositories (in parallel)
+      - name: Sync changed upstream repositories and feeds
         shell: bash
         run: |
           set -Eeuo pipefail
-          # Record what we currently track so a truncated upstream can't wipe the data.
-          {
-            echo "OLD_COUNT_ONE=$(git ls-files -- "$REPO_ONE_DIR" | wc -l)"
-            echo "OLD_COUNT_TWO=$(git ls-files -- "$REPO_TWO_DIR" | wc -l)"
-          } >> "$GITHUB_ENV"
+          prev_state() {
+            awk -v k="$1" '$1 == k {print $2; exit}' "$STATE_FILE" 2>/dev/null || true
+          }
 
-          rm -rf -- "$REPO_ONE_DIR" "$REPO_TWO_DIR"
-          git clone --depth=1 --no-tags --quiet "$REPO_ONE" "$REPO_ONE_DIR" &
-          pid_one=$!
-          git clone --depth=1 --no-tags --quiet "$REPO_TWO" "$REPO_TWO_DIR" &
-          pid_two=$!
-          wait "$pid_one"
-          wait "$pid_two"
+          ONE_SHA="$(prev_state "$REPO_ONE_DIR")"
+          TWO_SHA="$(prev_state "$REPO_TWO_DIR")"
+          KEV_SHA="$(prev_state "$KEV_DIR")"
+          EPSS_ID="$(prev_state "$EPSS_DIR")"
 
-          {
-            echo "ONE_SHA=$(git -C "$REPO_ONE_DIR" rev-parse HEAD)"
-            echo "TWO_SHA=$(git -C "$REPO_TWO_DIR" rev-parse HEAD)"
-          } >> "$GITHUB_ENV"
+          DO_CVE=false
+          DO_NVD=false
+          [[ "$SYNC_CVE" == "true" || ! -d "$REPO_ONE_DIR" ]] && DO_CVE=true
+          [[ "$SYNC_NVD" == "true" || ! -d "$REPO_TWO_DIR" ]] && DO_NVD=true
 
-      - name: Flatten CVE list, remove upstream-only files, sanity-check size
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          if [[ ! -d "$REPO_ONE_DIR/cves" ]]; then
-            echo "::error::Expected upstream directory '$REPO_ONE_DIR/cves' was not found."
-            exit 1
+          OLD_COUNT_ONE="$(git ls-files -- "$REPO_ONE_DIR" | wc -l)"
+          OLD_COUNT_TWO="$(git ls-files -- "$REPO_TWO_DIR" | wc -l)"
+
+          pid_one=""
+          pid_two=""
+          if [[ "$DO_CVE" == "true" ]]; then
+            rm -rf -- "$REPO_ONE_DIR"
+            git clone --depth=1 --no-tags --quiet "$REPO_ONE" "$REPO_ONE_DIR" &
+            pid_one=$!
           fi
-
-          shopt -s dotglob nullglob
-          cve_entries=("$REPO_ONE_DIR"/cves/*)
-          if ((${#cve_entries[@]})); then
-            mv -- "${cve_entries[@]}" "$REPO_ONE_DIR/"
+          if [[ "$DO_NVD" == "true" ]]; then
+            rm -rf -- "$REPO_TWO_DIR"
+            git clone --depth=1 --no-tags --quiet "$REPO_TWO" "$REPO_TWO_DIR" &
+            pid_two=$!
           fi
-          shopt -u dotglob nullglob
-
-          rm -rf -- \
-            "$REPO_ONE_DIR/cves" \
-            "$REPO_ONE_DIR/deltaLog.json" \
-            "$REPO_ONE_DIR/delta.json" \
-            "$REPO_ONE_DIR/.git" \
-            "$REPO_ONE_DIR/.github"
-          rm -f -- \
-            "$REPO_ONE_DIR/.gitattributes" \
-            "$REPO_ONE_DIR/.gitignore" \
-            "$REPO_ONE_DIR/README.md"
-
-          rm -rf -- "$REPO_TWO_DIR/.git" "$REPO_TWO_DIR/.github"
-          rm -rf -- "$REPO_TWO_DIR/LICENSES" "$REPO_TWO_DIR/_scripts"
-          rm -f -- "$REPO_TWO_DIR/README.md" "$REPO_TWO_DIR/_state.csv"
+          [[ -n "$pid_one" ]] && wait "$pid_one"
+          [[ -n "$pid_two" ]] && wait "$pid_two"
 
           check_retained() {
             local dir="$1" old="$2" new
@@ -150,23 +175,103 @@ jobs:
               exit 1
             fi
           }
-          check_retained "$REPO_ONE_DIR" "$OLD_COUNT_ONE"
-          check_retained "$REPO_TWO_DIR" "$OLD_COUNT_TWO"
+
+          if [[ "$DO_CVE" == "true" ]]; then
+            ONE_SHA="$(git -C "$REPO_ONE_DIR" rev-parse HEAD)"
+            if [[ ! -d "$REPO_ONE_DIR/cves" ]]; then
+              echo "::error::Expected upstream directory '$REPO_ONE_DIR/cves' was not found."
+              exit 1
+            fi
+            shopt -s dotglob nullglob
+            cve_entries=("$REPO_ONE_DIR"/cves/*)
+            if ((${#cve_entries[@]})); then
+              mv -- "${cve_entries[@]}" "$REPO_ONE_DIR/"
+            fi
+            shopt -u dotglob nullglob
+            rm -rf -- \
+              "$REPO_ONE_DIR/cves" \
+              "$REPO_ONE_DIR/deltaLog.json" \
+              "$REPO_ONE_DIR/delta.json" \
+              "$REPO_ONE_DIR/.git" \
+              "$REPO_ONE_DIR/.github"
+            rm -f -- \
+              "$REPO_ONE_DIR/.gitattributes" \
+              "$REPO_ONE_DIR/.gitignore" \
+              "$REPO_ONE_DIR/README.md"
+            check_retained "$REPO_ONE_DIR" "$OLD_COUNT_ONE"
+          fi
+
+          if [[ "$DO_NVD" == "true" ]]; then
+            TWO_SHA="$(git -C "$REPO_TWO_DIR" rev-parse HEAD)"
+            rm -rf -- "$REPO_TWO_DIR/.git" "$REPO_TWO_DIR/.github"
+            rm -rf -- "$REPO_TWO_DIR/LICENSES" "$REPO_TWO_DIR/_scripts"
+            rm -f -- "$REPO_TWO_DIR/README.md" "$REPO_TWO_DIR/_state.csv"
+            check_retained "$REPO_TWO_DIR" "$OLD_COUNT_TWO"
+          fi
+
+          if [[ "$SYNC_KEV" == "true" || ! -f "$KEV_DIR/known_exploited_vulnerabilities.json" ]]; then
+            mkdir -p "$KEV_DIR"
+            kev_tmp="$(mktemp -d)"
+            git clone --depth=1 --no-tags --quiet "$REPO_KEV" "$kev_tmp"
+            KEV_SHA="$(git -C "$kev_tmp" rev-parse HEAD)"
+            jq -e '.vulnerabilities | length > 0' "$kev_tmp/known_exploited_vulnerabilities.json" >/dev/null
+            mv -f -- "$kev_tmp/known_exploited_vulnerabilities.json" "$KEV_DIR/known_exploited_vulnerabilities.json"
+            if [[ -f "$kev_tmp/LICENSE" ]]; then
+              mv -f -- "$kev_tmp/LICENSE" "$KEV_DIR/LICENSE"
+            fi
+            rm -rf -- "$kev_tmp"
+            echo "cisa-kev: synced ($KEV_SHA)"
+          fi
+
+          if [[ "$SYNC_EPSS" == "true" || ! -f "$EPSS_DIR/epss_scores-current.csv" ]]; then
+            mkdir -p "$EPSS_DIR"
+            hdr_file="$(mktemp)"
+            gz_file="$(mktemp)"
+            csv_file="$(mktemp)"
+            curl -fsSL --retry 3 --retry-delay 5 -D "$hdr_file" -o "$gz_file" "$EPSS_URL"
+            gzip -dc "$gz_file" > "$csv_file"
+            [[ "$(sed -n '2p' "$csv_file")" == "cve,epss,percentile" ]] || {
+              echo "::error::Unexpected EPSS CSV header."
+              exit 1
+            }
+            new_epss_lines="$(wc -l < "$csv_file")"
+            old_epss_lines="$(wc -l < "$EPSS_DIR/epss_scores-current.csv" 2>/dev/null || echo 0)"
+            echo "epss: $new_epss_lines lines (previously: $old_epss_lines)"
+            if (( new_epss_lines < 1000 )) || (( old_epss_lines > 0 && new_epss_lines * 100 < old_epss_lines * MIN_RETAIN_PERCENT )); then
+              echo "::error::EPSS has $new_epss_lines lines vs $old_epss_lines (<${MIN_RETAIN_PERCENT}% retained); refusing to overwrite."
+              exit 1
+            fi
+            EPSS_ID="$(tr -d '\r' < "$hdr_file" | awk -F': *' 'tolower($1)=="etag"{val=$2} END{gsub(/[" ]/, "", val); print val}')"
+            if [[ -z "$EPSS_ID" ]]; then
+              EPSS_ID="$(tr -d '\r' < "$hdr_file" | awk -F': *' 'tolower($1)=="last-modified"{val=$2} END{gsub(/[ ,:]+/, "_", val); print val}')"
+            fi
+            mv -f -- "$csv_file" "$EPSS_DIR/epss_scores-current.csv"
+            rm -f -- "$hdr_file" "$gz_file"
+          fi
+
+          {
+            echo "ONE_SHA=$ONE_SHA"
+            echo "TWO_SHA=$TWO_SHA"
+            echo "KEV_SHA=$KEV_SHA"
+            echo "EPSS_ID=$EPSS_ID"
+          } >> "$GITHUB_ENV"
 
       - name: Commit and push only when content changed
         shell: bash
         run: |
           set -Eeuo pipefail
-          # Record the exact upstream commits we synced; the `check` job reads this.
-          printf '%s %s\n%s %s\n' \
-            "$REPO_ONE_DIR" "$ONE_SHA" "$REPO_TWO_DIR" "$TWO_SHA" > "$STATE_FILE"
+          printf '%s %s\n%s %s\n%s %s\n%s %s\n' \
+            "$REPO_ONE_DIR" "$ONE_SHA" \
+            "$REPO_TWO_DIR" "$TWO_SHA" \
+            "$KEV_DIR" "$KEV_SHA" \
+            "$EPSS_DIR" "$EPSS_ID" > "$STATE_FILE"
 
-          git add -A -- "$REPO_ONE_DIR" "$REPO_TWO_DIR" "$STATE_FILE"
+          git add -A -- "$REPO_ONE_DIR" "$REPO_TWO_DIR" "$KEV_DIR" "$EPSS_DIR" "$STATE_FILE"
           if git diff --cached --quiet; then
             echo "Nothing to commit."
             exit 0
           fi
-          git commit --quiet -m "Sync upstream CVE data: $(date -u +'%Y-%m-%d %H:%M UTC') (cvelistV5 ${ONE_SHA:0:7}, nvd ${TWO_SHA:0:7})"
+          git commit --quiet -m "Sync upstream threat data: $(date -u +'%Y-%m-%d %H:%M UTC') (cvelistV5 ${ONE_SHA:0:7}, nvd ${TWO_SHA:0:7}, kev ${KEV_SHA:0:7})"
           # If the push is rejected (someone pushed meanwhile) the state file is not
           # updated, so the next scheduled run simply retries from scratch.
           git push origin "HEAD:${GITHUB_REF_NAME}"

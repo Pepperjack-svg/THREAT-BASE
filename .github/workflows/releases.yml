@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          for dir in cvelistV5 nvd-json-data-feeds; do
+          for dir in cvelistV5 nvd-json-data-feeds cisa-kev epss; do
             [[ -d "$dir" ]] || { echo "::error::Required directory '$dir' is missing."; exit 1; }
           done
 
@@ -41,12 +41,33 @@ jobs:
           pid_one=$!
           zip -qr -X nvd-json-data-feeds.zip nvd-json-data-feeds -x 'nvd-json-data-feeds/.git/*' 'nvd-json-data-feeds/**/.git/*' &
           pid_two=$!
+          zip -qr -X cisa-kev.zip cisa-kev &
+          pid_three=$!
+          zip -qr -X epss.zip epss &
+          pid_four=$!
           wait "$pid_one"
           wait "$pid_two"
-          ls -lh cvelistV5.zip nvd-json-data-feeds.zip
-          for f in cvelistV5.zip nvd-json-data-feeds.zip; do
+          wait "$pid_three"
+          wait "$pid_four"
+
+          # Free ~6 GiB of checked-out directories before downloading/splitting full OSV.
+          rm -rf -- cvelistV5 nvd-json-data-feeds cisa-kev epss
+
+      - name: Download and split full OSV export (< 2 GiB parts)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 -o osv-all.zip \
+            https://storage.googleapis.com/osv-vulnerabilities/all.zip
+          python3 -c "import zipfile; z = zipfile.ZipFile('osv-all.zip'); assert len(z.infolist()) > 0; print('OSV entries:', len(z.infolist()))"
+          split -b 1800M -d -a 2 osv-all.zip osv-all.zip.part-
+          rm -f -- osv-all.zip
+
+          ls -lh cvelistV5.zip nvd-json-data-feeds.zip cisa-kev.zip epss.zip osv-all.zip.part-*
+          for f in cvelistV5.zip nvd-json-data-feeds.zip cisa-kev.zip epss.zip osv-all.zip.part-*; do
             (( $(stat -c %s "$f") < 2147483648 )) || { echo "::error::$f exceeds GitHub's 2 GiB release-asset limit."; exit 1; }
           done
+          sha256sum cvelistV5.zip nvd-json-data-feeds.zip cisa-kev.zip epss.zip osv-all.zip.part-* > SHA256SUMS
 
       - name: Create release, then prune previous automated releases
         shell: bash
@@ -58,10 +79,10 @@ jobs:
           tag="auto-zip-$(date -u +'%Y-%m-%d-%H%M%S')"
 
           gh release create "$tag" \
-            cvelistV5.zip nvd-json-data-feeds.zip \
+            cvelistV5.zip nvd-json-data-feeds.zip cisa-kev.zip epss.zip osv-all.zip.part-* SHA256SUMS \
             --target "$sha" --latest \
             --title "Automated ZIP Release $(date -u +'%Y-%m-%d %H:%M UTC')" \
-            --notes "Automated ZIP release of cvelistV5 and nvd-json-data-feeds (commit ${sha:0:7})."
+            --notes "Automated release of cvelistV5, nvd-json-data-feeds, cisa-kev, epss, and full OSV export (commit ${sha:0:7}). Verify with \`sha256sum -c SHA256SUMS\` and reassemble OSV with \`cat osv-all.zip.part-* > osv-all.zip\`."
 
           # Only touch releases this workflow created (tag prefix auto-zip-);
           # never delete manually created releases/tags.
